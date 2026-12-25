@@ -8,6 +8,9 @@
 
 - Bump OpenTelemetry dependencies to 0.33.1.
 
+- `awc` client spans now carry `network.protocol.version`, taken from the
+  response.
+
 ## v0.25.0
 
 Released 2026-Sep-21

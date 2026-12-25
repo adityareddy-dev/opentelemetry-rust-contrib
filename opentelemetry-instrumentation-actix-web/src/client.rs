@@ -1,6 +1,6 @@
 use crate::{
     middleware::get_scope,
-    util::{http_method_str, http_url},
+    util::{http_method_str, http_url, protocol_version},
 };
 use actix_http::{encoding::Decoder, BoxedPayloadStream, Error, Payload};
 use actix_web::{
@@ -26,8 +26,8 @@ use opentelemetry::{
 use opentelemetry_semantic_conventions::{
     attribute::{ERROR_TYPE, HTTP_REQUEST_BODY_SIZE},
     trace::{
-        HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, SERVER_ADDRESS, SERVER_PORT, URL_FULL,
-        USER_AGENT_ORIGINAL,
+        HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_VERSION, SERVER_ADDRESS,
+        SERVER_PORT, URL_FULL, USER_AGENT_ORIGINAL,
     },
 };
 use serde::Serialize;
@@ -313,6 +313,11 @@ fn record_response<T>(response: &ClientResponse<T>, cx: &Context) {
     let status = convert_status(response.status());
 
     span.set_attribute(KeyValue::new(HTTP_RESPONSE_STATUS_CODE, status_code as i64));
+    // The request does not know the version that the connection negotiates
+    span.set_attribute(KeyValue::new(
+        NETWORK_PROTOCOL_VERSION,
+        protocol_version(response.version()),
+    ));
 
     // Per semconv: set error.type to status code for error responses
     if status_code >= 400 {
@@ -346,5 +351,98 @@ impl Injector for ActixClientCarrier<'_> {
         let header_name = HeaderName::from_str(key).expect("Must be header name");
         let header_value = HeaderValue::from_str(&value).expect("Must be a header value");
         self.request.headers_mut().insert(header_name, header_value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::thread;
+
+    use awc::Client;
+    use opentelemetry::global;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    use serial_test::serial;
+
+    use super::ClientExt;
+
+    /// Helper to set up a tracer provider with in-memory exporter for testing
+    fn setup_test_tracer() -> (SdkTracerProvider, InMemorySpanExporter) {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        global::set_tracer_provider(provider.clone());
+        (provider, exporter)
+    }
+
+    /// Helper to answer one request on a free port with the given raw response
+    fn serve_once(response: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        addr
+    }
+
+    fn network_protocol_version(span: &SpanData) -> Option<String> {
+        span.attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == "network.protocol.version")
+            .map(|kv| kv.value.to_string())
+    }
+
+    /// Test that network.protocol.version holds the version of the response.
+    #[actix_web::test]
+    #[serial]
+    async fn test_protocol_version_is_taken_from_response() {
+        for (response, version) in [
+            ("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", "1.0"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "1.1"),
+        ] {
+            let (provider, exporter) = setup_test_tracer();
+            let addr = serve_once(response);
+
+            Client::default()
+                .get(format!("http://{addr}/"))
+                .trace_request()
+                .send()
+                .await
+                .unwrap();
+
+            provider.force_flush().unwrap();
+
+            let spans = exporter.get_finished_spans().unwrap();
+            assert_eq!(spans.len(), 1, "Expected exactly one span");
+            assert_eq!(
+                network_protocol_version(&spans[0]).as_deref(),
+                Some(version)
+            );
+        }
+    }
+
+    /// Test that network.protocol.version is left out when no response arrives.
+    #[actix_web::test]
+    #[serial]
+    async fn test_protocol_version_is_left_out_without_response() {
+        let (provider, exporter) = setup_test_tracer();
+        let addr = serve_once("");
+
+        let res = Client::default()
+            .get(format!("http://{addr}/"))
+            .trace_request()
+            .send()
+            .await;
+        assert!(res.is_err());
+
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1, "Expected exactly one span");
+        assert_eq!(network_protocol_version(&spans[0]), None);
     }
 }
