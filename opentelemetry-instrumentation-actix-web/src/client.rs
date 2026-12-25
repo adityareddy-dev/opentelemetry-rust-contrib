@@ -58,12 +58,10 @@ impl Debug for InstrumentedClientRequest {
     }
 }
 
+// Per semconv: the span name is the method alone when no low-cardinality target
+// is known, and an outgoing request carries no route template.
 fn default_span_namer(request: &ClientRequest) -> String {
-    format!(
-        "{} {}",
-        request.get_method(),
-        request.get_uri().host().unwrap_or_default()
-    )
+    request.get_method().to_string()
 }
 
 /// OpenTelemetry extensions for actix-web's [awc::Client].
@@ -268,7 +266,8 @@ impl InstrumentedClientRequest {
         self
     }
 
-    /// Customise the Span Name, for example to reduce cardinality
+    /// Customise the Span Name, for example to add a low-cardinality route.
+    /// The default is the request method.
     ///
     /// Example:
     /// ```
@@ -276,10 +275,10 @@ impl InstrumentedClientRequest {
     /// use opentelemetry_instrumentation_actix_web::ClientExt;
     ///
     /// async fn execute_request(client: &Client) -> Result<(), SendRequestError> {
-    ///     let res = client.get("http://localhost:8080")
+    ///     let res = client.get("http://localhost:8080/users/123")
     ///         // Add `trace_request` before `send` to any awc request to add instrumentation
     ///         .trace_request()
-    ///         .with_span_namer(|r| format!("HTTP {}", r.get_method()))
+    ///         .with_span_namer(|r| format!("{} /users/{{id}}", r.get_method()))
     ///         .send()
     ///         .await?;
     ///
@@ -346,5 +345,65 @@ impl Injector for ActixClientCarrier<'_> {
         let header_name = HeaderName::from_str(key).expect("Must be header name");
         let header_value = HeaderValue::from_str(&value).expect("Must be a header value");
         self.request.headers_mut().insert(header_name, header_value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::thread;
+
+    use awc::Client;
+    use opentelemetry::global;
+    use opentelemetry::trace::SpanKind;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use serial_test::serial;
+
+    use super::ClientExt;
+
+    /// Helper to set up a tracer provider with in-memory exporter for testing
+    fn setup_test_tracer() -> (SdkTracerProvider, InMemorySpanExporter) {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        global::set_tracer_provider(provider.clone());
+        (provider, exporter)
+    }
+
+    /// Helper to answer one request on a free port with the given raw response
+    fn serve_once(response: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        addr
+    }
+
+    /// Test that the default span name is the method, without the host or the path.
+    #[actix_web::test]
+    #[serial]
+    async fn test_default_span_name_is_method() {
+        let (provider, exporter) = setup_test_tracer();
+        let addr = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+
+        let resp = Client::default()
+            .get(format!("http://{addr}/users/123?a=1"))
+            .trace_request()
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+
+        provider.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1, "Expected exactly one span");
+        assert_eq!(spans[0].span_kind, SpanKind::Client);
+        assert_eq!(spans[0].name, "GET", "Span name should be 'METHOD'");
     }
 }

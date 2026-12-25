@@ -8,6 +8,13 @@
 
 - Bump OpenTelemetry dependencies to 0.33.1.
 
+- **Breaking** The default name of an `awc` client span is now the request method
+  (`GET`) instead of the method and the host (`GET example.com`), as defined by
+  the HTTP semantic conventions. The host is still in `server.address`. To keep
+  the old name, pass
+  `|r| format!("{} {}", r.get_method(), r.get_uri().host().unwrap_or_default())`
+  to `with_span_namer`.
+
 ## v0.25.0
 
 Released 2026-Sep-21
